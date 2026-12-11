@@ -2,6 +2,21 @@
   <h2>TUI for disk management and partitioning</h2>
 </div>
 
+> [!IMPORTANT]
+> **This is a modified fork of [mkbula/disktui](https://github.com/mkbula/disktui).**
+> It is not an upstream release. The upstream crates.io/AUR packages do **not**
+> contain these changes. This fork adds:
+>
+> - rename filesystem labels with `r` (partitions and whole-disk filesystems)
+> - `R` to resize and `s` to scan for new devices
+> - privileged operations that authenticate **inside the TUI** through `sudo`
+>   on a private pty, with `pkexec` fallback (fixes polkit's
+>   `No session for cookie`)
+> - `disktui-auth-check`, a Rust diagnostic for password/session problems
+> - `Enter` focuses the partition list like `Tab`
+>
+> See [Installation](#-installation) to install this fork.
+
 ## Demo
 https://github.com/user-attachments/assets/841aec6a-0d4b-4738-a637-a3a27469348e
 
@@ -28,35 +43,36 @@ https://github.com/user-attachments/assets/841aec6a-0d4b-4738-a637-a3a27469348e
 
 ## 🚀 Installation
 
-### 📦 crates.io
+### From the release (recommended)
 
-You can install `disktui` from [crates.io](https://crates.io/crates/disktui)
-
-```shell
-cargo install disktui
-```
-
-### 🐧 Arch Linux
-
-You can install `disktui` from the [AUR](https://aur.archlinux.org/packages/disktui) using an AUR helper like [paru](https://github.com/Morganamilo/paru).
+Download `disktui-1.4.0-x86_64-linux.tar.gz` from the
+[latest release](https://github.com/Elfix1700/disktui/releases/latest), then:
 
 ```bash
-paru -S disktui
+tar -xzf disktui-1.4.0-x86_64-linux.tar.gz
+cd disktui-1.4.0-x86_64-linux
+install -Dm755 disktui disktui-helper disktui-auth-check ~/.local/bin/
+hash -r
+disktui
+```
+
+`~/.local/bin` comes before `/usr/bin` in `PATH`, so this version overrides a
+distro package. If the old package is installed, remove it first to avoid
+conflicts:
+
+```bash
+# Arch/Manjaro: remove only the old package, keep its runtime dependencies
+sudo pacman -R disktui
 ```
 
 ### ⚒️ Build from source
 
-Run the following command:
-
-```shell
-git clone https://github.com/Maciejonos/disktui
+```bash
+git clone https://github.com/Elfix1700/disktui
 cd disktui
 cargo build --release
-```
-
-run with
-```shell
-./target/release/disktui
+install -Dm755 target/release/disktui target/release/disktui-helper target/release/disktui-auth-check ~/.local/bin/
+hash -r
 ```
 
 Do not run the TUI itself with `sudo`: privileged disk operations are executed
