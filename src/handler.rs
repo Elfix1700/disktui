@@ -11,7 +11,34 @@ use crate::notification::{Notification, NotificationLevel};
 use crate::operations::HelperConnection;
 use crate::protocol::Request;
 
-type SharedHelper = Arc<HelperConnection>;
+fn auth_failure_message(output: &str) -> String {
+	let user = crate::utils::current_username();
+	let lower = output.to_ascii_lowercase();
+
+	if lower.contains("locked") {
+		format!(
+			"Account '{}' is temporarily locked after failed logins. Wait a few minutes, then try again.",
+			user
+		)
+	} else if lower.contains("no session for cookie") {
+		format!(
+			"pkexec could not complete authentication for '{}' because polkit lost the session. Try again.",
+			user
+		)
+	} else if lower.contains("not in the sudoers file")
+		|| lower.contains("is not allowed to execute")
+	{
+		format!("User '{}' is not allowed to use sudo.", user)
+	} else if output.trim().is_empty() {
+		"Authentication could not start. Make sure sudo or polkit is available, then try again."
+			.to_string()
+	} else {
+		format!(
+			"Authentication failed. Use the password for user '{}' (your login password).",
+			user
+		)
+	}
+}
 
 fn check_operation_in_progress(app: &App, sender: &UnboundedSender<Event>) -> bool {
 	if app.operation_in_progress.load(Ordering::Acquire) {
@@ -26,28 +53,6 @@ fn check_operation_in_progress(app: &App, sender: &UnboundedSender<Event>) -> bo
 	}
 }
 
-fn ensure_helper(app: &mut App, sender: &UnboundedSender<Event>) -> Option<SharedHelper> {
-	if let Some(ref helper) = app.helper {
-		return Some(helper.clone());
-	}
-
-	match HelperConnection::spawn() {
-		Ok(helper) => {
-			let helper = Arc::new(helper);
-			app.helper = Some(helper.clone());
-			Some(helper)
-		}
-		Err(e) => {
-			let _ = Notification::send(
-				format!("Failed to start privileged helper: {}", e),
-				NotificationLevel::Error,
-				sender,
-			);
-			None
-		}
-	}
-}
-
 fn spawn_helper_operation(
 	app: &mut App,
 	sender: &UnboundedSender<Event>,
@@ -56,9 +61,16 @@ fn spawn_helper_operation(
 	if check_operation_in_progress(app, sender) {
 		return false;
 	}
-	let Some(helper) = ensure_helper(app, sender) else {
-		return false;
+
+	let Some(helper) = app.helper.clone() else {
+		app.auth_dialog = crate::app::AuthDialogState {
+			show_dialog: true,
+			pending_request: Some(request),
+			..Default::default()
+		};
+		return true;
 	};
+
 	app.operation_in_progress.store(true, Ordering::Release);
 	let sender_clone = sender.clone();
 	let operation_flag = app.operation_in_progress.clone();
@@ -70,6 +82,89 @@ fn spawn_helper_operation(
 	true
 }
 
+async fn handle_auth_dialog(
+	key_event: KeyEvent,
+	app: &mut App,
+	sender: UnboundedSender<Event>,
+) -> AppResult<()> {
+	if key_event.code == KeyCode::Char('c')
+		&& key_event.modifiers.contains(KeyModifiers::CONTROL)
+	{
+		app.quit();
+		return Ok(());
+	}
+
+	if app.auth_dialog.authenticating {
+		return Ok(());
+	}
+
+	match key_event.code {
+		KeyCode::Esc => {
+			app.auth_dialog = crate::app::AuthDialogState::default();
+		}
+		KeyCode::Enter => {
+			let password = app.auth_dialog.input.value().to_string();
+			if password.is_empty() {
+				let _ = Notification::send(
+					"Password cannot be empty".to_string(),
+					NotificationLevel::Warning,
+					&sender,
+				);
+				return Ok(());
+			}
+
+			let Some(request) = app.auth_dialog.pending_request.clone() else {
+				app.auth_dialog = crate::app::AuthDialogState::default();
+				return Ok(());
+			};
+
+			app.auth_dialog.authenticating = true;
+			app.auth_dialog.error = None;
+			app.auth_dialog.input = tui_input::Input::default();
+			app.operation_in_progress.store(true, Ordering::Release);
+
+			let sender_clone = sender.clone();
+			let operation_flag = app.operation_in_progress.clone();
+			tokio::task::spawn_blocking(move || {
+				match HelperConnection::spawn_with_auth(&password) {
+					Ok(helper) => {
+						let helper = Arc::new(helper);
+						match helper.request(Request::Ping, &sender_clone) {
+							Ok(_) => {
+								let _ = sender_clone.send(Event::HelperReady(helper.clone()));
+								let _ = helper.request(request, &sender_clone);
+								let _ = sender_clone.send(Event::Refresh);
+							}
+							Err(_) => {
+								operation_flag.store(false, Ordering::Release);
+								let output = helper.auth_output().unwrap_or_default();
+								let message = auth_failure_message(&output);
+								let _ = sender_clone.send(Event::AuthFailed(message));
+								return;
+							}
+						}
+					}
+					Err(e) => {
+						operation_flag.store(false, Ordering::Release);
+						let _ = sender_clone.send(Event::AuthFailed(format!(
+							"Failed to start authentication: {}",
+							e
+						)));
+						return;
+					}
+				}
+				operation_flag.store(false, Ordering::Release);
+			});
+		}
+		_ => {
+			app.auth_dialog
+				.input
+				.handle_event(&crossterm::event::Event::Key(key_event));
+		}
+	}
+	Ok(())
+}
+
 pub async fn handle_key_events(
     key_event: KeyEvent,
     app: &mut App,
@@ -79,6 +174,10 @@ pub async fn handle_key_events(
     if app.show_help {
         app.show_help = false;
         return Ok(());
+    }
+
+    if app.auth_dialog.show_dialog {
+        return handle_auth_dialog(key_event, app, sender).await;
     }
 
     if app.passphrase_dialog.show_dialog {
@@ -101,6 +200,10 @@ pub async fn handle_key_events(
         return handle_resize_dialog(key_event, app, sender).await;
     }
 
+    if app.rename_dialog.show_dialog {
+        return handle_rename_dialog(key_event, app, sender).await;
+    }
+
     match key_event.code {
         KeyCode::Char('q') | KeyCode::Char('Q') => {
             if app.focused_block == FocusedBlock::DiskInfo {
@@ -120,6 +223,14 @@ pub async fn handle_key_events(
         KeyCode::Char('?') => {
             app.show_help = true;
         }
+        KeyCode::Char(c) if c == config.disk.scan => {
+            let _ = Notification::send(
+                "Scanning for new devices...".to_string(),
+                NotificationLevel::Info,
+                &sender,
+            );
+            let _ = sender.send(Event::Refresh);
+        }
         KeyCode::Char(c) if c == config.disk.info => {
             if app.focused_block == FocusedBlock::Disks
                 || app.focused_block == FocusedBlock::Partitions
@@ -129,7 +240,7 @@ pub async fn handle_key_events(
                 app.focused_block = FocusedBlock::Disks;
             }
         }
-        KeyCode::Tab | KeyCode::BackTab => {
+        KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab => {
             app.focused_block = match app.focused_block {
                 FocusedBlock::Disks => FocusedBlock::Partitions,
                 FocusedBlock::Partitions => FocusedBlock::Disks,
@@ -261,6 +372,61 @@ pub async fn handle_key_events(
                         app.resize_dialog.size_input = tui_input::Input::default();
                     }
                 }
+        }
+        KeyCode::Char(c) if c == config.disk.rename => {
+            if app.focused_block == FocusedBlock::Partitions
+                && let Some(partition) = app.selected_partition() {
+                    let name = partition.name.clone();
+                    let mapper_device = partition.mapper_device.clone();
+                    let filesystem = partition.filesystem.clone();
+                    let label = partition.label.clone();
+                    let is_encrypted = partition.is_encrypted;
+                    let is_mounted = partition.is_mounted;
+
+                    open_rename_dialog(
+                        app,
+                        &sender,
+                        name,
+                        mapper_device,
+                        filesystem,
+                        label,
+                        is_encrypted,
+                        is_mounted,
+                    );
+                } else if app.focused_block == FocusedBlock::Disks
+                    && let Some(disk) = app.selected_disk() {
+                        if disk.device.partitions.len() == 1
+                            && disk.device.partitions[0].name == disk.device.name
+                            && disk.device.partitions[0].filesystem.is_some() {
+                                let partition = &disk.device.partitions[0];
+                                let name = partition.name.clone();
+                                let mapper_device = partition.mapper_device.clone();
+                                let filesystem = partition.filesystem.clone();
+                                let label = partition.label.clone();
+                                let is_encrypted = partition.is_encrypted;
+                                let is_mounted = partition.is_mounted;
+
+                                open_rename_dialog(
+                                    app,
+                                    &sender,
+                                    name,
+                                    mapper_device,
+                                    filesystem,
+                                    label,
+                                    is_encrypted,
+                                    is_mounted,
+                                );
+                            } else {
+                                let _ = Notification::send(
+                                    format!(
+                                        "{} has a partition table. Press Tab and rename a partition label instead.",
+                                        disk.device.name
+                                    ),
+                                    NotificationLevel::Warning,
+                                    &sender,
+                                );
+                            }
+                    }
         }
         KeyCode::Char(c) if c == config.disk.lock => {
             if app.focused_block == FocusedBlock::Partitions
@@ -787,6 +953,192 @@ async fn handle_resize_dialog(
         _ => {
             app.resize_dialog
                 .size_input
+                .handle_event(&crossterm::event::Event::Key(key_event));
+        }
+    }
+    Ok(())
+}
+
+fn fs_requires_unmount(fs: Option<&str>) -> bool {
+    !matches!(
+        fs,
+        Some("ext2") | Some("ext3") | Some("ext4") | Some("btrfs")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_rename_dialog(
+    app: &mut App,
+    sender: &UnboundedSender<Event>,
+    name: String,
+    mapper_device: Option<String>,
+    filesystem: Option<String>,
+    label: Option<String>,
+    is_encrypted: bool,
+    is_mounted: bool,
+) {
+    if is_encrypted && mapper_device.is_none() {
+        let _ = Notification::send(
+            format!(
+                "{} is encrypted and locked. Unlock it first (press 'l').",
+                name
+            ),
+            NotificationLevel::Error,
+            sender,
+        );
+        return;
+    }
+
+    if !is_encrypted && filesystem.is_none() {
+        let _ = Notification::send(
+            format!("No filesystem on {}. Format it first (press 'f').", name),
+            NotificationLevel::Error,
+            sender,
+        );
+        return;
+    }
+
+    let luks_unlocked = is_encrypted && mapper_device.is_some();
+
+    if is_mounted && !luks_unlocked && fs_requires_unmount(filesystem.as_deref()) {
+        let _ = Notification::send(
+            format!("{} is mounted. Unmount it first (press 'm')", name),
+            NotificationLevel::Warning,
+            sender,
+        );
+        return;
+    }
+
+    let target_device = mapper_device.unwrap_or(name);
+    app.rename_dialog = crate::app::RenameDialogState {
+        show_dialog: true,
+        input: tui_input::Input::new(label.clone().unwrap_or_default()),
+        target_device,
+        filesystem: if luks_unlocked { None } else { filesystem },
+        current_label: label,
+    };
+}
+
+fn validate_label(label: &str, fs: Option<&str>) -> Result<(), String> {
+    if label.is_empty() {
+        return Ok(());
+    }
+
+    let fs_name = fs.unwrap_or("filesystem");
+
+    if label.chars().any(|c| c.is_control()) || label.contains('/') {
+        return Err(format!(
+            "Label contains invalid characters for {}.",
+            fs_name
+        ));
+    }
+
+    match fs {
+        Some("ext2") | Some("ext3") | Some("ext4") => {
+            if label.len() > 16 {
+                return Err(format!(
+                    "Label too long for {}: maximum 16 bytes.",
+                    fs_name
+                ));
+            }
+        }
+        Some("vfat") | Some("fat32") => {
+            if label.len() > 11 {
+                return Err(format!(
+                    "Label too long for {}: maximum 11 bytes.",
+                    fs_name
+                ));
+            }
+            if !label.chars().all(|c| (' '..='~').contains(&c))
+                || label.chars().any(|c| "\"*,:;<>?\\|".contains(c))
+            {
+                return Err(format!(
+                    "Label contains invalid characters for {}.",
+                    fs_name
+                ));
+            }
+        }
+        Some("exfat") => {
+            if label.encode_utf16().count() > 15 {
+                return Err(format!(
+                    "Label too long for {}: maximum 15 characters.",
+                    fs_name
+                ));
+            }
+            if label.chars().any(|c| "\"*/:<>?\\|".contains(c)) {
+                return Err(format!(
+                    "Label contains invalid characters for {}.",
+                    fs_name
+                ));
+            }
+        }
+        Some("ntfs") => {
+            if label.encode_utf16().count() > 128 {
+                return Err(format!(
+                    "Label too long for {}: maximum 128 characters.",
+                    fs_name
+                ));
+            }
+        }
+        Some("btrfs") => {
+            if label.len() > 255 {
+                return Err(format!(
+                    "Label too long for {}: maximum 255 bytes.",
+                    fs_name
+                ));
+            }
+        }
+        Some("xfs") => {
+            if label.chars().count() > 12 {
+                return Err(format!(
+                    "Label too long for {}: maximum 12 characters.",
+                    fs_name
+                ));
+            }
+            if label.contains(' ') {
+                return Err(format!(
+                    "Label contains invalid characters for {}.",
+                    fs_name
+                ));
+            }
+        }
+        Some("swap") if label.len() > 15 => {
+            return Err(format!(
+                "Label too long for {}: maximum 15 bytes.",
+                fs_name
+            ));
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+async fn handle_rename_dialog(
+    key_event: KeyEvent,
+    app: &mut App,
+    sender: UnboundedSender<Event>,
+) -> AppResult<()> {
+    match key_event.code {
+        KeyCode::Esc => {
+            app.rename_dialog = crate::app::RenameDialogState::default();
+        }
+        KeyCode::Enter => {
+            let label = app.rename_dialog.input.value().trim().to_string();
+            let filesystem = app.rename_dialog.filesystem.clone();
+
+            if let Err(message) = validate_label(&label, filesystem.as_deref()) {
+                let _ = Notification::send(message, NotificationLevel::Error, &sender);
+                return Ok(());
+            }
+
+            let device = app.rename_dialog.target_device.clone();
+            app.rename_dialog = crate::app::RenameDialogState::default();
+            spawn_helper_operation(app, &sender, Request::RenameLabel { device, label });
+        }
+        _ => {
+            app.rename_dialog
+                .input
                 .handle_event(&crossterm::event::Event::Key(key_event));
         }
     }

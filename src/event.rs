@@ -1,10 +1,13 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{Event as CrosstermEvent, KeyEvent};
 use futures::{FutureExt, StreamExt};
 use tokio::sync::mpsc;
 
-use crate::{app::AppResult, notification::Notification};
+use crate::{
+    app::AppResult, notification::Notification, operations::HelperConnection,
+};
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -14,6 +17,8 @@ pub enum Event {
     Refresh,
     StartProgress(String),
     EndProgress,
+    HelperReady(Arc<HelperConnection>),
+    AuthFailed(String),
 }
 
 #[derive(Debug)]

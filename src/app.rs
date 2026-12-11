@@ -1,6 +1,7 @@
 use crate::disk::Disk;
 use crate::notification::Notification;
 use crate::operations::{FilesystemType, HelperConnection, get_smart_data, list_block_devices};
+use crate::protocol::Request;
 use crate::theme::Theme;
 use anyhow::Result;
 use ratatui::widgets::{ListState, TableState};
@@ -155,6 +156,23 @@ pub struct ResizeDialogState {
 	pub size_input: Input,
 }
 
+#[derive(Debug, Default)]
+pub struct RenameDialogState {
+    pub show_dialog: bool,
+    pub input: Input,
+    pub target_device: String,
+    pub filesystem: Option<String>,
+    pub current_label: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct AuthDialogState {
+    pub show_dialog: bool,
+    pub input: Input,
+    pub pending_request: Option<Request>,
+    pub error: Option<String>,
+    pub authenticating: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PassphraseOperation {
@@ -202,6 +220,8 @@ pub struct App {
     pub format_dialog: FormatDialogState,
     pub partition_dialog: PartitionDialogState,
     pub resize_dialog: ResizeDialogState,
+    pub rename_dialog: RenameDialogState,
+    pub auth_dialog: AuthDialogState,
     pub passphrase_dialog: PassphraseDialogState,
     pub confirmation_dialog: ConfirmationDialog,
     pub theme: Theme,
@@ -244,6 +264,8 @@ impl App {
             format_dialog: FormatDialogState::default(),
             partition_dialog: PartitionDialogState::default(),
             resize_dialog: ResizeDialogState::default(),
+            rename_dialog: RenameDialogState::default(),
+            auth_dialog: AuthDialogState::default(),
             passphrase_dialog: PassphraseDialogState::default(),
             confirmation_dialog: ConfirmationDialog::default(),
             theme: Theme::new(),

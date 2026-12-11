@@ -6,6 +6,8 @@ use crate::utils::format_bytes;
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 use tokio::process::Command;
@@ -15,22 +17,283 @@ pub struct HelperConnection {
 	child: Child,
 	stdin: Arc<Mutex<ChildStdin>>,
 	stdout: Arc<Mutex<BufReader<ChildStdout>>>,
+	auth_output: Option<Arc<Mutex<String>>>,
+}
+
+impl std::fmt::Debug for HelperConnection {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("HelperConnection")
+			.field("pid", &self.child.id())
+			.finish()
+	}
+}
+
+fn helper_path() -> std::path::PathBuf {
+	std::env::current_exe()
+		.ok()
+		.and_then(|p| p.parent().map(|d| d.join("disktui-helper")))
+		.unwrap_or_else(|| std::path::PathBuf::from("/usr/bin/disktui-helper"))
+}
+
+/// Wait until the terminal has echo disabled, meaning the password reader is
+/// ready. Fall back after a short timeout in case the prompt is not from polkit.
+fn wait_for_echo_off(fd: libc::c_int) {
+	use std::time::{Duration, Instant};
+
+	let deadline = Instant::now() + Duration::from_millis(1000);
+	while Instant::now() < deadline {
+		let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+		let rc = unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) };
+		if rc == 0 {
+			let termios = unsafe { termios.assume_init() };
+			if termios.c_lflag & libc::ECHO == 0 {
+				return;
+			}
+		}
+		std::thread::sleep(Duration::from_millis(2));
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthBackend {
+	Sudo,
+	Pkexec,
+}
+
+/// Prefer sudo when it is installed and this user is allowed to use it.
+/// pkexec's internal text agent can fail with "No session for cookie" when it
+/// runs on a private terminal, so sudo is the more reliable path here.
+fn sudo_is_usable() -> bool {
+	let output = std::process::Command::new("sudo")
+		.args(["-n", "-l"])
+		.env("LC_ALL", "C")
+		.output();
+
+	match output {
+		Ok(output) => {
+			if output.status.success() {
+				return true;
+			}
+
+			let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+			!stderr.contains("not in the sudoers file")
+				&& !stderr.contains("is not allowed to execute")
+				&& !stderr.contains("may not run sudo")
+		}
+		Err(_) => false,
+	}
+}
+
+fn select_auth_backend() -> AuthBackend {
+	if sudo_is_usable() {
+		AuthBackend::Sudo
+	} else {
+		AuthBackend::Pkexec
+	}
+}
+
+/// A child process whose password prompt runs on a private pseudo-terminal.
+pub struct AuthSession {
+	child: Child,
+	auth_output: Arc<Mutex<String>>,
+	reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AuthSession {
+	/// Everything the child printed on its private terminal so far.
+	pub fn output(&self) -> String {
+		self.auth_output
+			.lock()
+			.map(|output| output.clone())
+			.unwrap_or_default()
+	}
+
+	/// Wait for the child to exit and for the terminal reader to finish.
+	pub fn wait(mut self) -> std::io::Result<(std::process::ExitStatus, String)> {
+		let status = self.child.wait()?;
+		if let Some(reader) = self.reader.take() {
+			let _ = reader.join();
+		}
+		Ok((status, self.output()))
+	}
+}
+
+/// Spawn `command` with a private pseudo-terminal as its controlling terminal
+/// and stderr. The worker answers the first password prompt and keeps the
+/// terminal output available for diagnostics.
+pub fn spawn_authenticated(
+	mut command: std::process::Command,
+	password: &str,
+) -> Result<AuthSession> {
+	let mut master_fd: libc::c_int = -1;
+	let mut slave_fd: libc::c_int = -1;
+	let rc = unsafe {
+		libc::openpty(
+			&mut master_fd,
+			&mut slave_fd,
+			std::ptr::null_mut(),
+			std::ptr::null(),
+			std::ptr::null(),
+		)
+	};
+	if rc != 0 {
+		return Err(anyhow!(
+			"Failed to create authentication terminal: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+
+	unsafe {
+		// The master stays in this process only; the slave must survive exec
+		// so the authentication backend can use it as its controlling terminal.
+		libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+		libc::fcntl(slave_fd, libc::F_SETFD, 0);
+		let winsize = libc::winsize {
+			ws_row: 24,
+			ws_col: 80,
+			ws_xpixel: 0,
+			ws_ypixel: 0,
+		};
+		libc::ioctl(master_fd, libc::TIOCSWINSZ, &winsize);
+	}
+
+	let stderr_fd = unsafe { libc::dup(slave_fd) };
+	if stderr_fd == -1 {
+		unsafe {
+			libc::close(master_fd);
+			libc::close(slave_fd);
+		}
+		return Err(anyhow!(
+			"Failed to prepare authentication terminal: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+
+	command.stderr(unsafe { Stdio::from_raw_fd(stderr_fd) });
+
+	unsafe {
+		command.pre_exec(move || {
+			if libc::setsid() == -1 {
+				return Err(std::io::Error::last_os_error());
+			}
+			if libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0) == -1 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+
+	let child = match command.spawn() {
+		Ok(child) => child,
+		Err(e) => {
+			unsafe {
+				libc::close(master_fd);
+				libc::close(slave_fd);
+			}
+			return Err(anyhow::Error::new(e).context("Failed to spawn privileged helper"));
+		}
+	};
+
+	unsafe {
+		libc::close(slave_fd);
+	}
+
+	let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+	let auth_output = Arc::new(Mutex::new(String::new()));
+	let thread_output = auth_output.clone();
+	let mut password = password.as_bytes().to_vec();
+	let reader = std::thread::spawn(move || {
+		use std::io::{Read, Write};
+
+		let mut master = master;
+		let master_fd = master.as_raw_fd();
+		let mut buffer = [0u8; 1024];
+		let mut seen = String::new();
+		let mut sent = false;
+		loop {
+			match master.read(&mut buffer) {
+				Ok(0) => break,
+				Ok(n) => {
+					let chunk = String::from_utf8_lossy(&buffer[..n]).into_owned();
+					if let Ok(mut output) = thread_output.lock() {
+						output.push_str(&chunk);
+						if output.len() > 8192 {
+							let mut cut = output.len() - 8192;
+							while !output.is_char_boundary(cut) {
+								cut += 1;
+							}
+							output.drain(..cut);
+						}
+					}
+					seen.push_str(&chunk);
+					if seen.to_ascii_lowercase().contains("password") {
+						if sent {
+							// sudo asks again after a wrong password. Close the
+							// private terminal so it stops retrying and fails.
+							break;
+						}
+
+						// The prompt is printed before terminal echo is disabled.
+						// Wait for that setup, otherwise the password can be
+						// discarded by a flush of pending terminal input.
+						wait_for_echo_off(master_fd);
+						let _ = master.write_all(&password);
+						let _ = master.write_all(b"\n");
+						let _ = master.flush();
+						password.fill(0);
+						sent = true;
+						seen.clear();
+					} else if seen.len() > 4096 {
+						seen.clear();
+					}
+				}
+				Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+				Err(_) => break,
+			}
+		}
+	});
+
+	Ok(AuthSession {
+		child,
+		auth_output,
+		reader: Some(reader),
+	})
 }
 
 impl HelperConnection {
-	pub fn spawn() -> Result<Self> {
-		let helper_path = std::env::current_exe()
-			.ok()
-			.and_then(|p| p.parent().map(|d| d.join("disktui-helper")))
-			.unwrap_or_else(|| std::path::PathBuf::from("/usr/bin/disktui-helper"));
+	/// Output written by the authentication backend, if available.
+	pub fn auth_output(&self) -> Option<String> {
+		self.auth_output
+			.as_ref()
+			.and_then(|output| output.lock().ok().map(|output| output.clone()))
+	}
 
-		let mut child = std::process::Command::new("pkexec")
-			.arg(&helper_path)
-			.stdin(Stdio::piped())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::null())
-			.spawn()
-			.context("Failed to spawn helper via pkexec")?;
+	/// Spawn the privileged helper giving the authentication backend a private
+	/// pseudo-terminal for its password prompt. The helper protocol still uses
+	/// stdin/stdout pipes, so the prompt never touches the TUI terminal.
+	pub fn spawn_with_auth(password: &str) -> Result<Self> {
+		let helper_path = helper_path();
+
+		let mut command = match select_auth_backend() {
+			AuthBackend::Sudo => {
+				let mut command = std::process::Command::new("sudo");
+				command.arg("--").arg(&helper_path);
+				command.env("LC_ALL", "C").env("LANG", "C");
+				command
+			}
+			AuthBackend::Pkexec => {
+				let mut command = std::process::Command::new("pkexec");
+				command.arg(&helper_path);
+				command
+			}
+		};
+		command.stdin(Stdio::piped()).stdout(Stdio::piped());
+
+		let AuthSession {
+			mut child,
+			auth_output,
+			..
+		} = spawn_authenticated(command, password)?;
 
 		let stdin = child.stdin.take().ok_or_else(|| anyhow!("Failed to get stdin"))?;
 		let stdout = child.stdout.take().ok_or_else(|| anyhow!("Failed to get stdout"))?;
@@ -39,6 +302,7 @@ impl HelperConnection {
 			child,
 			stdin: Arc::new(Mutex::new(stdin)),
 			stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
+			auth_output: Some(auth_output),
 		})
 	}
 

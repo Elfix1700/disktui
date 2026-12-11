@@ -599,6 +599,233 @@ async fn resize_partition(partition: &str, _new_size: &str, _writer: &mut Respon
 	Err(anyhow!("Partition resize not implemented yet"))
 }
 
+fn validate_label(label: &str, fs: &str) -> Result<()> {
+	if label.is_empty() {
+		return Ok(());
+	}
+
+	if label.chars().any(|c| c.is_control()) || label.contains('/') {
+		return Err(anyhow!("Label contains invalid characters for {}.", fs));
+	}
+
+	match fs {
+		"ext2" | "ext3" | "ext4" => {
+			if label.len() > 16 {
+				return Err(anyhow!("Label too long for {}: maximum 16 bytes.", fs));
+			}
+		}
+		"vfat" | "fat32" => {
+			if label.len() > 11 {
+				return Err(anyhow!("Label too long for {}: maximum 11 bytes.", fs));
+			}
+			if !label.chars().all(|c| (' '..='~').contains(&c))
+				|| label.chars().any(|c| "\"*,:;<>?\\|".contains(c))
+			{
+				return Err(anyhow!("Label contains invalid characters for {}.", fs));
+			}
+		}
+		"exfat" => {
+			if label.encode_utf16().count() > 15 {
+				return Err(anyhow!("Label too long for {}: maximum 15 characters.", fs));
+			}
+			if label.chars().any(|c| "\"*/:<>?\\|".contains(c)) {
+				return Err(anyhow!("Label contains invalid characters for {}.", fs));
+			}
+		}
+		"ntfs" => {
+			if label.encode_utf16().count() > 128 {
+				return Err(anyhow!("Label too long for {}: maximum 128 characters.", fs));
+			}
+		}
+		"btrfs" => {
+			if label.len() > 255 {
+				return Err(anyhow!("Label too long for {}: maximum 255 bytes.", fs));
+			}
+		}
+		"xfs" => {
+			if label.chars().count() > 12 {
+				return Err(anyhow!("Label too long for {}: maximum 12 characters.", fs));
+			}
+			if label.contains(' ') {
+				return Err(anyhow!("Label contains invalid characters for {}.", fs));
+			}
+		}
+		"swap" if label.len() > 15 => {
+			return Err(anyhow!("Label too long for {}: maximum 15 bytes.", fs));
+		}
+		_ => {}
+	}
+
+	Ok(())
+}
+
+async fn rename_label(device: &str, label: &str, writer: &mut ResponseWriter) -> Result<()> {
+	let label = label.trim();
+
+	validate_device_name(device)?;
+
+	let device_path = get_device_path(device);
+	if !std::path::Path::new(&device_path).exists() {
+		return Err(anyhow!("Device {} does not exist", device_path));
+	}
+
+	let output = Command::new("lsblk")
+		.args(["-no", "FSTYPE", &device_path])
+		.output()
+		.await
+		.context("Failed to detect filesystem")?;
+	let fstype = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+	if fstype.is_empty() {
+		return Err(anyhow!(
+			"No filesystem detected on {}. Format it first (press 'f').",
+			device
+		));
+	}
+
+	if fstype == "crypto_LUKS" {
+		return Err(anyhow!(
+			"{} is encrypted and locked. Unlock it first (press 'l').",
+			device
+		));
+	}
+
+	validate_label(label, &fstype)?;
+
+	let mounted = is_mounted(device).await?;
+	let is_swap = fstype == "swap";
+	let swap_active = if is_swap {
+		let output = Command::new("swapon")
+			.args(["--show=NAME", "--noheadings"])
+			.output()
+			.await
+			.context("Failed to check swap status")?;
+		String::from_utf8_lossy(&output.stdout)
+			.lines()
+			.any(|line| line.trim() == device_path)
+	} else {
+		false
+	};
+
+	if is_swap && swap_active {
+		return Err(anyhow!(
+			"{} is active swap. Disable it first with swapoff.",
+			device
+		));
+	}
+
+	let requires_unmount = matches!(fstype.as_str(), "vfat" | "fat32" | "exfat" | "ntfs" | "xfs");
+	if requires_unmount && mounted {
+		return Err(anyhow!(
+			"{} is mounted. Unmount it first (press 'm')",
+			device
+		));
+	}
+
+	let mut target = device_path.clone();
+	if fstype == "btrfs" && mounted {
+		let output = Command::new("findmnt")
+			.args(["-n", "-o", "TARGET", &device_path])
+			.output()
+			.await
+			.context("Failed to find btrfs mount point")?;
+		if output.status.success()
+			&& let Some(first_line) = String::from_utf8_lossy(&output.stdout).lines().next() {
+				let mount_point = first_line.trim();
+				if !mount_point.is_empty() {
+					target = mount_point.to_string();
+				}
+			}
+	}
+
+	let (cmd, args): (&str, Vec<String>) = match fstype.as_str() {
+		"ext2" | "ext3" | "ext4" => {
+			("e2label", vec![target.clone(), label.to_string()])
+		}
+		"vfat" | "fat32" => {
+			if label.is_empty() {
+				("fatlabel", vec!["--reset".to_string(), device_path.clone()])
+			} else {
+				("fatlabel", vec![device_path.clone(), label.to_string()])
+			}
+		}
+		"exfat" => ("exfatlabel", vec![device_path.clone(), label.to_string()]),
+		"ntfs" => ("ntfslabel", vec![device_path.clone(), label.to_string()]),
+		"btrfs" => (
+			"btrfs",
+			vec![
+				"filesystem".to_string(),
+				"label".to_string(),
+				target.clone(),
+				label.to_string(),
+			],
+		),
+		"xfs" => {
+			if label.is_empty() {
+				(
+					"xfs_admin",
+					vec!["-L".to_string(), "--".to_string(), device_path.clone()],
+				)
+			} else {
+				(
+					"xfs_admin",
+					vec!["-L".to_string(), label.to_string(), device_path.clone()],
+				)
+			}
+		}
+		"swap" => (
+			"swaplabel",
+			vec!["-L".to_string(), label.to_string(), device_path.clone()],
+		),
+		_ => {
+			return Err(anyhow!(
+				"Relabel not supported for filesystem '{}'",
+				fstype
+			));
+		}
+	};
+
+	let which_output = Command::new("which").arg(cmd).output().await?;
+	if !which_output.status.success() {
+		return Err(anyhow!("{} not found. Install the appropriate package.", cmd));
+	}
+
+	writer.progress_start(format!("Renaming label of {}...", device))?;
+
+	let output = Command::new(cmd)
+		.args(&args)
+		.output()
+		.await
+		.context("Failed to execute label tool")?;
+
+	writer.progress_end()?;
+
+	if !output.status.success() {
+		let err = String::from_utf8_lossy(&output.stderr);
+		return Err(anyhow!("Rename failed: {}", err.trim()));
+	}
+
+	let _ = Command::new("udevadm")
+		.args(["trigger", &format!("--name-match={}", device_path)])
+		.output()
+		.await;
+	let _ = Command::new("udevadm")
+		.args(["settle", "--timeout=10"])
+		.output()
+		.await;
+
+	if label.is_empty() {
+		writer.notify("info", format!("Cleared label of {}", device))?;
+	} else {
+		writer.notify(
+			"info",
+			format!("Renamed {} label to \"{}\"", device, label),
+		)?;
+	}
+
+	Ok(())
+}
+
 async fn create_encrypted_partition(disk: &str, size: &str, passphrase: &str, fs_type: &str, writer: &mut ResponseWriter) -> Result<()> {
 	let partition = create_partition(disk, size, None, writer).await?;
 	encrypt_and_format(&partition, passphrase, fs_type, writer).await?;
@@ -621,12 +848,14 @@ async fn handle_request(request: Request, writer: &mut ResponseWriter) -> Result
 		}
 		Request::DeletePartition { partition } => delete_partition(&partition, writer).await,
 		Request::ResizePartition { partition, new_size } => resize_partition(&partition, &new_size, writer).await,
+		Request::RenameLabel { device, label } => rename_label(&device, &label, writer).await,
 		Request::UnlockLuks { device, passphrase, mapper_name } => unlock_luks(&device, &passphrase, &mapper_name, writer).await,
 		Request::LockLuks { mapper_name } => lock_luks(&mapper_name, writer).await,
 		Request::EncryptPartition { partition, passphrase } => encrypt_partition(&partition, &passphrase, writer).await,
 		Request::EncryptAndFormat { partition, passphrase, fs_type } => {
 			encrypt_and_format(&partition, &passphrase, &fs_type, writer).await
 		}
+		Request::Ping => Ok(()),
 		Request::Shutdown => std::process::exit(0),
 	}
 }

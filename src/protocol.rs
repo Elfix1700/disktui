@@ -39,6 +39,10 @@ pub enum Request {
 		partition: String,
 		new_size: String,
 	},
+	RenameLabel {
+		device: String,
+		label: String,
+	},
 	UnlockLuks {
 		device: String,
 		passphrase: String,
@@ -56,6 +60,7 @@ pub enum Request {
 		passphrase: String,
 		fs_type: String,
 	},
+	Ping,
 	Shutdown,
 }
 

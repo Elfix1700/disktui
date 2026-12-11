@@ -49,6 +49,16 @@ async fn main() -> AppResult<()> {
                 app.progress.disk_model.clear();
                 app.operation_in_progress.store(false, std::sync::atomic::Ordering::Release);
             }
+            Event::HelperReady(helper) => {
+                app.helper = Some(helper);
+                app.auth_dialog = disktui::app::AuthDialogState::default();
+            }
+            Event::AuthFailed(message) => {
+                app.auth_dialog.authenticating = false;
+                app.auth_dialog.show_dialog = true;
+                app.auth_dialog.input = Default::default();
+                app.auth_dialog.error = Some(message);
+            }
         }
     }
 

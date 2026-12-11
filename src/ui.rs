@@ -7,12 +7,15 @@ use ratatui::{
 };
 
 use crate::app::{App, FocusedBlock, PartitionDialogMode};
-use crate::utils::format_bytes;
+use crate::utils::{current_username, format_bytes};
 use ratatui::widgets::Wrap;
 
 pub fn render(app: &mut App, frame: &mut Frame) {
     if app.show_help {
         render_help_dialog(frame);
+    } else if app.auth_dialog.show_dialog {
+        render_main(app, frame);
+        render_auth_dialog(app, frame);
     } else if app.progress.show_dialog {
         render_main(app, frame);
         render_progress_dialog(app, frame);
@@ -31,6 +34,9 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     } else if app.resize_dialog.show_dialog {
         render_main(app, frame);
         render_resize_dialog(app, frame);
+    } else if app.rename_dialog.show_dialog {
+        render_main(app, frame);
+        render_rename_dialog(app, frame);
     } else if app.focused_block == FocusedBlock::DiskInfo {
         render_main(app, frame);
         render_disk_info(app, frame);
@@ -387,8 +393,8 @@ fn render_context_help(app: &App, frame: &mut Frame, area: Rect) {
                 let mut spans = vec![
                     Span::from("Tab ").bold().yellow(),
                     Span::from("Switch | "),
-                    Span::from("j/k ").bold().yellow(),
-                    Span::from("Scroll | "),
+                    Span::from("s ").bold().yellow(),
+                    Span::from("Scan | "),
                 ];
 
                 if has_free_space && has_partition_table {
@@ -397,6 +403,11 @@ fn render_context_help(app: &App, frame: &mut Frame, area: Rect) {
                         Span::from("New Partition | "),
                     ]);
                 }
+
+                spans.extend_from_slice(&[
+                    Span::from("r ").bold().yellow(),
+                    Span::from("Rename | "),
+                ]);
 
                 spans.extend_from_slice(&[
                     Span::from("f ").bold().yellow(),
@@ -416,8 +427,8 @@ fn render_context_help(app: &App, frame: &mut Frame, area: Rect) {
                 Line::from(vec![
                     Span::from("Tab ").bold().yellow(),
                     Span::from("Switch | "),
-                    Span::from("j/k ").bold().yellow(),
-                    Span::from("Select disk | "),
+                    Span::from("s ").bold().yellow(),
+                    Span::from("Scan | "),
                     Span::from("? ").bold().yellow(),
                     Span::from("Help | "),
                     Span::from("q ").bold().yellow(),
@@ -441,8 +452,8 @@ fn render_context_help(app: &App, frame: &mut Frame, area: Rect) {
                 let mut spans = vec![
                     Span::from("Tab ").bold().yellow(),
                     Span::from("Switch | "),
-                    Span::from("j/k ").bold().yellow(),
-                    Span::from("Scroll | "),
+                    Span::from("s ").bold().yellow(),
+                    Span::from("Scan | "),
                 ];
 
                 if is_encrypted {
@@ -474,8 +485,15 @@ fn render_context_help(app: &App, frame: &mut Frame, area: Rect) {
 
                 if !is_mounted && !is_encrypted {
                     spans.extend_from_slice(&[
-                        Span::from("r ").bold().yellow(),
+                        Span::from("R ").bold().yellow(),
                         Span::from("Resize | "),
+                    ]);
+                }
+
+                if !is_encrypted || is_unlocked {
+                    spans.extend_from_slice(&[
+                        Span::from("r ").bold().yellow(),
+                        Span::from("Rename | "),
                     ]);
                 }
 
@@ -493,8 +511,8 @@ fn render_context_help(app: &App, frame: &mut Frame, area: Rect) {
                 Line::from(vec![
                     Span::from("Tab ").bold().yellow(),
                     Span::from("Switch | "),
-                    Span::from("j/k ").bold().yellow(),
-                    Span::from("Select partition | "),
+                    Span::from("s ").bold().yellow(),
+                    Span::from("Scan | "),
                     Span::from("? ").bold().yellow(),
                     Span::from("Help | "),
                     Span::from("q ").bold().yellow(),
@@ -503,6 +521,8 @@ fn render_context_help(app: &App, frame: &mut Frame, area: Rect) {
             }
         }
         _ => Line::from(vec![
+            Span::from("s ").bold().yellow(),
+            Span::from("Scan | "),
             Span::from("? ").bold().yellow(),
             Span::from("Help | "),
             Span::from("q ").bold().yellow(),
@@ -518,7 +538,7 @@ fn render_help_dialog(frame: &mut Frame) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Fill(1),
-            Constraint::Length(35),
+            Constraint::Length(38),
             Constraint::Fill(1),
         ])
         .flex(Flex::SpaceBetween)
@@ -536,7 +556,7 @@ fn render_help_dialog(frame: &mut Frame) {
 
     let help_text = vec![
         Line::from("Navigation:").bold().yellow(),
-        Line::from("  Tab/Shift+Tab  - Navigate between blocks"),
+        Line::from("  Tab/Shift+Tab/Enter - Navigate between blocks"),
         Line::from("  j/Down         - Scroll down"),
         Line::from("  k/Up           - Scroll up"),
         Line::from(""),
@@ -545,7 +565,8 @@ fn render_help_dialog(frame: &mut Frame) {
             .yellow(),
         Line::from("  f  - Format partition/disk"),
         Line::from("  m  - Mount/unmount"),
-        Line::from("  r  - Resize partition (unmounted only)"),
+        Line::from("  R  - Resize partition (unmounted only)"),
+        Line::from("  r  - Rename filesystem label"),
         Line::from("  d  - Delete partition"),
         Line::from(""),
         Line::from("Disk Operations (focus on Disks):")
@@ -553,6 +574,7 @@ fn render_help_dialog(frame: &mut Frame) {
             .yellow(),
         Line::from("  p  - Partition (create table/partition)"),
         Line::from("  i  - Show disk SMART info"),
+        Line::from("  r  - Rename whole-disk filesystem label"),
         Line::from(""),
         Line::from("Workflow for USB with ISO:").bold().yellow(),
         Line::from("  1. Tab to Partitions, press 'm' to unmount"),
@@ -562,6 +584,7 @@ fn render_help_dialog(frame: &mut Frame) {
         Line::from("  5. Tab to Partitions, select partition, press 'f'"),
         Line::from(""),
         Line::from("Other:").bold().yellow(),
+        Line::from("  s  - Scan for new disks/devices"),
         Line::from("  ?  - Toggle this help | q  - Quit"),
         Line::from(""),
         Line::from("Press any key to close").centered().italic(),
@@ -1150,6 +1173,201 @@ fn render_resize_dialog(app: &mut App, frame: &mut Frame) {
         frame.render_widget(size_input, chunks[3]);
         frame.render_widget(help_text, chunks[5]);
     }
+}
+
+fn label_limit_text(fs: Option<&str>) -> Option<(&'static str, &'static str)> {
+    match fs {
+        Some("ext2") | Some("ext3") | Some("ext4") => Some(("16", "bytes")),
+        Some("vfat") | Some("fat32") => Some(("11", "bytes")),
+        Some("exfat") => Some(("15", "characters")),
+        Some("ntfs") => Some(("128", "characters")),
+        Some("btrfs") => Some(("255", "bytes")),
+        Some("xfs") => Some(("12", "characters")),
+        Some("swap") => Some(("15", "bytes")),
+        _ => None,
+    }
+}
+
+fn render_rename_dialog(app: &mut App, frame: &mut Frame) {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(30),
+            Constraint::Length(14),
+            Constraint::Percentage(30),
+        ])
+        .split(frame.area());
+
+    let area = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Fill(1),
+            Constraint::Length(60),
+            Constraint::Fill(1),
+        ])
+        .split(popup_layout[1])[1];
+
+    let border_block = Block::default()
+        .title(format!(" Rename {} ", app.rename_dialog.target_device))
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Thick)
+        .border_style(Style::default().fg(Color::Green));
+
+    let inner_area = border_block.inner(area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2), // Filesystem and current label
+            Constraint::Length(1), // Spacing
+            Constraint::Length(1), // Label line
+            Constraint::Length(3), // Input box with border
+            Constraint::Length(1), // Spacing
+            Constraint::Length(2), // Help text
+            Constraint::Fill(1),   // Remaining space
+        ])
+        .split(inner_area);
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(border_block, area);
+
+    let filesystem = app
+        .rename_dialog
+        .filesystem
+        .clone()
+        .unwrap_or_else(|| "encrypted (auto-detect)".to_string());
+    let current_label = app
+        .rename_dialog
+        .current_label
+        .clone()
+        .unwrap_or_else(|| "-".to_string());
+
+    let info_text = Paragraph::new(format!(
+        "Filesystem: {}\nCurrent Label: {}",
+        filesystem, current_label
+    ))
+    .style(Style::default().fg(Color::White));
+
+    let label_text = if let Some((max, unit)) =
+        label_limit_text(app.rename_dialog.filesystem.as_deref())
+    {
+        format!("New Label (max {} {}, empty to remove):", max, unit)
+    } else {
+        "New Label (empty to remove):".to_string()
+    };
+    let label = Paragraph::new(label_text);
+
+    let label_input = Paragraph::new(app.rename_dialog.input.value())
+        .block(Block::default().borders(Borders::ALL));
+
+    let help_text = Paragraph::new(
+        "Enter: Apply | Esc: Cancel\n\
+         Only the filesystem label is changed. Data is untouched.",
+    )
+    .alignment(Alignment::Center)
+    .style(Style::default().fg(Color::Yellow));
+
+    frame.render_widget(info_text, chunks[0]);
+    frame.render_widget(label, chunks[2]);
+    frame.render_widget(label_input, chunks[3]);
+    frame.render_widget(help_text, chunks[5]);
+}
+
+fn render_auth_dialog(app: &App, frame: &mut Frame) {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(30),
+            Constraint::Length(14),
+            Constraint::Percentage(30),
+        ])
+        .split(frame.area());
+
+    let area = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Fill(1),
+            Constraint::Length(60),
+            Constraint::Fill(1),
+        ])
+        .split(popup_layout[1])[1];
+
+    let border_block = Block::default()
+        .title(" Authentication Required ")
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Thick)
+        .border_style(Style::default().fg(Color::Cyan));
+
+    let inner_area = border_block.inner(area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2), // Status / error
+            Constraint::Length(1), // Spacing
+            Constraint::Length(1), // Label
+            Constraint::Length(3), // Input box
+            Constraint::Length(1), // Spacing
+            Constraint::Length(2), // Help text
+            Constraint::Fill(1),   // Remaining
+        ])
+        .split(inner_area);
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(border_block, area);
+
+    let warning = if let Some(error) = &app.auth_dialog.error {
+        Paragraph::new(error.as_str()).style(
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if app.auth_dialog.authenticating {
+        Paragraph::new(format!(
+            "Authenticating as '{}', please wait...",
+            current_username()
+        ))
+        .style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Paragraph::new(format!(
+            "Enter the password for user '{}' to continue.",
+            current_username()
+        ))
+        .style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    }
+    .alignment(Alignment::Center)
+    .wrap(Wrap { trim: true });
+
+    let label = Paragraph::new("Password:");
+
+    let masked_value: String = "*".repeat(app.auth_dialog.input.value().len());
+    let password_input = Paragraph::new(masked_value)
+        .block(Block::default().borders(Borders::ALL))
+        .style(Style::default().fg(Color::White));
+
+    let help_text = if app.auth_dialog.authenticating {
+        "Please wait..."
+    } else {
+        "Enter: Authenticate | Esc: Cancel"
+    };
+    let help = Paragraph::new(help_text)
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(Color::DarkGray));
+
+    frame.render_widget(warning, chunks[0]);
+    frame.render_widget(label, chunks[2]);
+    frame.render_widget(password_input, chunks[3]);
+    frame.render_widget(help, chunks[5]);
 }
 
 fn render_passphrase_dialog(app: &App, frame: &mut Frame) {

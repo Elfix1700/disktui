@@ -55,11 +55,17 @@ pub struct DiskKeys {
     #[serde(default = "default_resize")]
     pub resize: char,
 
+    #[serde(default = "default_rename")]
+    pub rename: char,
+
     #[serde(default = "default_lock")]
     pub lock: char,
 
     #[serde(default = "default_encrypt")]
     pub encrypt: char,
+
+    #[serde(default = "default_scan")]
+    pub scan: char,
 }
 
 impl Default for DiskKeys {
@@ -70,9 +76,11 @@ impl Default for DiskKeys {
             partition: 'p',
             mount: 'm',
             delete: 'd',
-            resize: 'r',
+            resize: 'R',
+            rename: 'r',
             lock: 'l',
             encrypt: 'e',
+            scan: 's',
         }
     }
 }
@@ -98,6 +106,10 @@ fn default_delete() -> char {
 }
 
 fn default_resize() -> char {
+    'R'
+}
+
+fn default_rename() -> char {
     'r'
 }
 
@@ -107,6 +119,10 @@ fn default_lock() -> char {
 
 fn default_encrypt() -> char {
     'e'
+}
+
+fn default_scan() -> char {
+    's'
 }
 
 impl Config {
